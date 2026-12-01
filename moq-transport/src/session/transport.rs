@@ -280,11 +280,17 @@ trait SendOps: MaybeSend {
     fn closed(&mut self) -> TransportFuture<'_, Result<(), Error>>;
 }
 
-impl<T: web_transport_trait::SendStream> SendOps for T {
+impl<T: web_transport_trait::SendStream + 'static> SendOps for T {
     fn write<'a>(&'a mut self, data: &'a [u8]) -> TransportFuture<'a, Result<usize, Error>> {
         Box::pin(async move { T::write(self, data).await.map_err(Error::new) })
     }
     fn set_priority(&mut self, priority: u8) {
+        // Quinn prioritizes larger number.
+        let priority = if (self as &dyn Any).is::<quinn::SendStream>() {
+            u8::MAX - priority
+        } else {
+            priority
+        };
         T::set_priority(self, priority);
     }
     fn finish(&mut self) -> Result<(), Error> {
