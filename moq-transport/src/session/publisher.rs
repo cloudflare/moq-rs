@@ -1781,6 +1781,7 @@ impl Publisher {
                 .map_err(|_| SessionError::Internal)?;
             match subscribeds.get_mut(&msg.id) {
                 Some(subscribed) => {
+                    self.release_subscribed_name(msg.id);
                     subscribed.recv_unsubscribe()?;
                     true
                 }
@@ -1835,11 +1836,18 @@ impl Publisher {
     }
 
     pub(super) fn cancel_subscribe(&self, id: u64) {
+        self.release_subscribed_name(id);
         if let Ok(mut subscribeds) = self.subscribeds.lock() {
             if let Some(mut subscribed) = subscribeds.remove(&id) {
                 let _ = subscribed.recv_unsubscribe();
             }
         }
+    }
+
+    /// Free the track name of an inbound SUBSCRIBE that is over. This comes before its
+    /// end is told, to the peer or to whoever serves it: either may use the name again
+    /// on hearing it. The entry stays for whatever still refers to the request ID.
+    pub(super) fn release_subscribed_name(&self, id: u64) {
         let _ = Self::drop_subscribed_name(&self.subscribed_names, id);
     }
 
@@ -1902,6 +1910,7 @@ impl Publisher {
 mod tests {
     use std::{
         collections::HashMap,
+        future::Future,
         sync::{Arc, Mutex},
     };
 
@@ -1989,6 +1998,79 @@ mod tests {
             error.error_code,
             message::RequestErrorCode::DuplicateSubscription as u64
         );
+    }
+
+    /// Looks whether a track's name is still taken when somebody who waits is woken.
+    struct NameWhenTold {
+        names: Arc<Mutex<NameRegistry>>,
+        name: FullTrackName,
+        taken: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for NameWhenTold {
+        fn wake(self: Arc<Self>) {
+            let taken = self.names.lock().unwrap().contains_name(&self.name);
+            self.taken.lock().unwrap().push(taken);
+        }
+    }
+
+    /// Whoever hears that a subscription is over, the peer or whoever serves it, may use
+    /// the track's name again at once.
+    #[tokio::test]
+    async fn a_subscriptions_name_is_free_before_its_end_is_told() {
+        let mut taken = Vec::new();
+        for end in ["REQUEST_ERROR", "UNSUBSCRIBE", "the request stream ends"] {
+            let (publisher_session, _peer_session) = loopback_session_pair().await;
+            let (outgoing, mut outgoing_recv) = Queue::default().split();
+            let (bidi_task_tx, _bidi_task_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut publisher = Publisher::new(
+                outgoing,
+                publisher_session,
+                None,
+                RequestId::new(0, 1),
+                bidi_task_tx,
+            );
+            let name = full_track_name("room/123", "video");
+            publisher
+                .recv_subscribe(message::Subscribe {
+                    id: 2,
+                    track_namespace: name.namespace.clone(),
+                    track_name: name.name.clone(),
+                    params: KeyValuePairs::default(),
+                })
+                .unwrap();
+            let subscribed = publisher.subscribed().await.unwrap();
+
+            let look = Arc::new(NameWhenTold {
+                names: publisher.subscribed_names.clone(),
+                name,
+                taken: Default::default(),
+            });
+            let waker = look.clone().into();
+            let mut context = std::task::Context::from_waker(&waker);
+            if end == "REQUEST_ERROR" {
+                let mut refused = std::pin::pin!(outgoing_recv.pop());
+                assert!(refused.as_mut().poll(&mut context).is_pending());
+                drop(subscribed);
+            } else {
+                let mut closed = std::pin::pin!(subscribed.closed());
+                assert!(closed.as_mut().poll(&mut context).is_pending());
+                if end == "UNSUBSCRIBE" {
+                    publisher
+                        .recv_unsubscribe(message::Unsubscribe { id: 2 })
+                        .unwrap();
+                } else {
+                    publisher.cancel_subscribe(2);
+                }
+            }
+
+            let looks = look.taken.lock().unwrap();
+            assert_eq!(looks.len(), 1, "{end}: told");
+            if looks[0] {
+                taken.push(end);
+            }
+        }
+        assert!(taken.is_empty(), "told while the name was taken: {taken:?}");
     }
 
     fn subgroup_track() -> (serve::SubgroupsWriter, serve::TrackReader) {
