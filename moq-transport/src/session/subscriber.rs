@@ -164,12 +164,25 @@ impl FetchStreamReg {
     }
 }
 
-/// Releases an outbound SUBSCRIBE's track-name reservation until its receive
-/// state is registered and takes ownership of cleanup.
-struct SubscribeCleanup {
-    subscriber: Subscriber,
+/// A subscription's hold on its track name and Track Alias, let go of on drop.
+///
+/// The subscription's receive state owns it and drops it before it tells anybody that
+/// the track is over, so whoever hears that may request the track again at once.
+pub(super) struct TrackReservation {
+    names: Arc<Mutex<NameRegistry>>,
+    aliases: Arc<Mutex<TrackAliasRegistry>>,
     request_id: u64,
-    active: bool,
+}
+
+impl Drop for TrackReservation {
+    fn drop(&mut self) {
+        if let Ok(mut aliases) = self.aliases.lock() {
+            aliases.remove_by_request_id(self.request_id);
+        }
+        if let Ok(mut names) = self.names.lock() {
+            names.remove_by_request_id(self.request_id);
+        }
+    }
 }
 
 /// Cleans session state whether a SUBSCRIBE stream pump returns or is dropped
@@ -294,28 +307,6 @@ impl Drop for SubscribeStreamCleanup {
         }
         if let Some(done) = self.done.take() {
             let _ = done.send(());
-        }
-    }
-}
-
-impl SubscribeCleanup {
-    fn new(subscriber: Subscriber, request_id: u64) -> Self {
-        Self {
-            subscriber,
-            request_id,
-            active: true,
-        }
-    }
-
-    fn disarm(mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for SubscribeCleanup {
-    fn drop(&mut self) {
-        if self.active {
-            self.subscriber.drop_subscribe_name(self.request_id);
         }
     }
 }
@@ -825,7 +816,7 @@ impl Subscriber {
         // §5.1: at most one subscriber-role subscription per track. Outbound
         // SUBSCRIBE and inbound PUBLISH both make this endpoint the subscriber,
         // so they share one registry. Reserved before the stream is opened;
-        // `SubscribeCleanup` releases it until the receive state is registered.
+        // `Subscribe::new` takes the reservation over, for the receive state.
         let full_name = FullTrackName {
             namespace: track.namespace.clone(),
             name: track.name.clone(),
@@ -840,7 +831,6 @@ impl Subscriber {
             }
             names.insert(full_name, request_id);
         }
-        let cleanup = SubscribeCleanup::new(self.clone(), request_id);
 
         let (mut send, recv, subscribe) =
             match Subscribe::new(self.clone(), request_id, track, params) {
@@ -875,7 +865,6 @@ impl Subscriber {
         match self.subscribes.lock() {
             Ok(mut subscribes) => {
                 subscribes.insert(request_id, recv);
-                cleanup.disarm();
             }
             Err(_) => {
                 tracing::warn!(
@@ -1382,29 +1371,24 @@ impl Subscriber {
         Ok(())
     }
 
+    /// The hold of request `id` on whatever name and alias are bound to it.
+    pub(super) fn reservation(&self, request_id: u64) -> TrackReservation {
+        TrackReservation {
+            names: self.subscriber_names.clone(),
+            aliases: self.track_alias_map.clone(),
+            request_id,
+        }
+    }
+
     /// Remove a subscribe from the active map, along with its alias and name
     /// reservations.
-    /// Only releases the alias and name reservations when a subscription was
-    /// actually removed. Request IDs are unique per session but the two maps
-    /// are keyed independently, so clearing unconditionally would let a
-    /// speculative lookup strip an inbound PUBLISH's reservations.
     pub(super) fn remove_subscribe(&self, id: u64) -> Option<SubscribeRecv> {
         // The reservations go under the lock the entry goes under: whoever finds
         // it gone, its handle as it drops among them, finds the name free.
         let mut subscribes = self.subscribes.lock().ok()?;
-        let subscribe = subscribes.remove(&id)?;
-        if let Ok(mut aliases) = self.track_alias_map.lock() {
-            aliases.remove_by_request_id(id);
-        }
-        self.drop_subscribe_name(id);
-        drop(subscribes);
+        let mut subscribe = subscribes.remove(&id)?;
+        subscribe.release();
         Some(subscribe)
-    }
-
-    fn drop_subscribe_name(&self, id: u64) {
-        if let Ok(mut names) = self.subscriber_names.lock() {
-            names.remove_by_request_id(id);
-        }
     }
 
     /// Handle an outbound SUBSCRIBE whose request stream ended.
@@ -1461,10 +1445,6 @@ impl Subscriber {
     /// PUBLISH-created one. The request id alone does not say which, so both
     /// maps are checked.
     fn recv_publish_done(&mut self, msg: &message::PublishDone) -> Result<(), SessionError> {
-        // `remove_subscribe` also releases the alias and name reservations for
-        // the request ID, so it must only run for an ID that really belongs to
-        // a SUBSCRIBE. Calling it speculatively would strip an inbound
-        // PUBLISH's reservations out from under it.
         let is_subscribe = self
             .subscribes
             .lock()
@@ -1992,10 +1972,7 @@ impl Subscriber {
             Ok(mut publishes_received) => {
                 publishes_received.insert(msg.id, recv);
             }
-            Err(_) => {
-                self.clear_subscription_reservations(msg.id)?;
-                return Err(SessionError::Internal);
-            }
+            Err(_) => return Err(SessionError::Internal),
         }
 
         tracing::debug!(
@@ -2090,11 +2067,12 @@ impl Subscriber {
     }
 
     fn remove_publish_received_state(&self, request_id: u64) -> Result<(), SessionError> {
+        // Its reservations go with it, under the same lock.
         self.publishes_received
             .lock()
             .map_err(|_| SessionError::Internal)?
             .remove(&request_id);
-        self.clear_subscription_reservations(request_id)
+        Ok(())
     }
 
     // ── FETCH data-stream routing ─────────────────────────────────────────────
@@ -2190,19 +2168,6 @@ impl Subscriber {
             }
             None => false,
         }
-    }
-
-    /// Release the alias and track-name reservations held by one subscription.
-    fn clear_subscription_reservations(&self, request_id: u64) -> Result<(), SessionError> {
-        self.track_alias_map
-            .lock()
-            .map_err(|_| SessionError::Internal)?
-            .remove_by_request_id(request_id);
-        self.subscriber_names
-            .lock()
-            .map_err(|_| SessionError::Internal)?
-            .remove_by_request_id(request_id);
-        Ok(())
     }
 
     /// Map a REQUEST_ERROR to a semantic ServeError so callers see
@@ -4820,6 +4785,134 @@ mod tests {
         assert!(
             subscriber.subscriber_names.lock().unwrap().is_empty(),
             "the track name reservation must be released so it can be republished"
+        );
+    }
+
+    /// Looks whether a track's name is still taken each time somebody who waits for the
+    /// track's end is woken.
+    struct NameWhenTold {
+        subscriber: Subscriber,
+        name: FullTrackName,
+        taken: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for NameWhenTold {
+        fn wake(self: Arc<Self>) {
+            let taken = self.subscriber.has_subscriber_name(&self.name);
+            self.taken.lock().unwrap().push(taken);
+        }
+    }
+
+    impl NameWhenTold {
+        /// Ends request `id` while `waits` waits for it.
+        fn look(
+            subscriber: &mut Subscriber,
+            id: u64,
+            waits: impl std::future::Future,
+            end: fn(&mut Subscriber, u64),
+        ) -> Vec<bool> {
+            let look = Arc::new(Self {
+                subscriber: subscriber.clone(),
+                name: FullTrackName {
+                    namespace: TrackNamespace::from_utf8_path("test/ns"),
+                    name: format!("video-{id}").into(),
+                },
+                taken: Default::default(),
+            });
+            assert!(subscriber.has_subscriber_name(&look.name));
+
+            let waker = look.clone().into();
+            let mut waits = std::pin::pin!(waits);
+            assert!(waits
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending());
+            end(subscriber, id);
+
+            let taken = look.taken.lock().unwrap();
+            taken.clone()
+        }
+    }
+
+    /// Whoever hears that a track is over may request it again at once, so its name is
+    /// free before anybody is told, however it ends.
+    #[tokio::test]
+    async fn a_tracks_name_is_free_before_its_end_is_told() {
+        type End = fn(&mut Subscriber, u64);
+        // Whether PUBLISH_DONE has announced a stream by then, and what ends the track.
+        let ends: [(&str, bool, End, End); 4] = [
+            (
+                "PUBLISH_DONE",
+                false,
+                |subscriber, id| publish_done(subscriber, id, 0),
+                |subscriber, id| publish_done(subscriber, id, 0),
+            ),
+            (
+                "the request stream ends",
+                false,
+                |subscriber, id| subscriber.abort_subscribe(id),
+                |subscriber, id| subscriber.abort_publish_received(id),
+            ),
+            (
+                "the announced stream ends",
+                true,
+                |subscriber, id| {
+                    assert!(subscriber.note_subscribe_stream_received(id));
+                    subscriber.note_subscribe_stream_finished(id);
+                },
+                |subscriber, id| {
+                    assert!(subscriber.note_publish_stream_received(id));
+                    subscriber.note_publish_stream_finished(id);
+                },
+            ),
+            (
+                "the announced stream never comes",
+                true,
+                |subscriber, id| subscriber.expire_subscribe_drain(id),
+                |subscriber, id| subscriber.expire_publish_done_drain(id),
+            ),
+        ];
+
+        let mut taken = Vec::new();
+        for (end, announced, subscribe_ends, publish_ends) in ends {
+            let (mut subscriber, _tasks) = test_subscriber_with_tasks(loopback_session().await);
+
+            let (writer, reader) =
+                serve::Track::new(TrackNamespace::from_utf8_path("test/ns"), "video-0").produce();
+            subscriber.subscriber_names.lock().unwrap().insert(
+                FullTrackName {
+                    namespace: writer.namespace.clone(),
+                    name: writer.name.clone(),
+                },
+                0,
+            );
+            let subscribe = register_test_subscribe(&subscriber, writer, 0, 42);
+            if announced {
+                publish_done(&mut subscriber, 0, 1);
+            }
+            let waits = async { tokio::join!(subscribe.closed(), reader.closed()) };
+            let looks = NameWhenTold::look(&mut subscriber, 0, waits, subscribe_ends);
+            assert_eq!(looks.len(), 2, "SUBSCRIBE, {end}: both are told");
+            if looks.contains(&true) {
+                taken.push(format!("SUBSCRIBE, {end}"));
+            }
+
+            inbound_publish(&mut subscriber, 1, 7);
+            let mut publish = subscriber.publish_received().await.unwrap();
+            let reader = publish.take_reader().unwrap();
+            if announced {
+                publish_done(&mut subscriber, 1, 1);
+            }
+            let waits = async { tokio::join!(publish.closed(), reader.closed()) };
+            let looks = NameWhenTold::look(&mut subscriber, 1, waits, publish_ends);
+            assert_eq!(looks.len(), 2, "PUBLISH, {end}: both are told");
+            if looks.contains(&true) {
+                taken.push(format!("PUBLISH, {end}"));
+            }
+        }
+        assert!(
+            taken.is_empty(),
+            "told while the name was taken: {taken:#?}"
         );
     }
 

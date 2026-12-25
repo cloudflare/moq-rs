@@ -25,7 +25,7 @@ use crate::{
     watch::{State, StateWeak},
 };
 
-use super::{DoneOutcome, StreamDrain, Subscriber};
+use super::{DoneOutcome, StreamDrain, Subscriber, TrackReservation};
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 
@@ -262,6 +262,9 @@ impl Drop for PublishReceived {
 /// Stored in `Subscriber::publishes_received`. Stream and datagram receive
 /// paths write Objects directly into the `TrackWriterMode` here.
 pub(crate) struct PublishReceivedRecv {
+    /// First, because fields drop in order and dropping the next ones tells whoever
+    /// waits that the track is over.
+    reservation: Option<TrackReservation>,
     control: std::sync::Arc<serve::TrackControl>,
     /// Shared state so both the transport and app can observe PUBLISH_DONE.
     state: State<PublishReceivedState>,
@@ -285,7 +288,8 @@ impl PublishReceivedRecv {
     }
 
     /// Create a `PublishReceived` / `PublishReceivedRecv` pair from a PUBLISH
-    /// message. Both handles share the same state.
+    /// message. Both handles share the same state, and the second takes over what
+    /// the caller has reserved for `request_id`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn produce(
         session: Subscriber,
@@ -300,6 +304,7 @@ impl PublishReceivedRecv {
         reader: TrackReader,
     ) -> (PublishReceived, PublishReceivedRecv) {
         let (app_state, transport_state) = State::<PublishReceivedState>::default().split();
+        let reservation = Some(session.reservation(request_id));
 
         let app = PublishReceived::new(
             session,
@@ -313,6 +318,7 @@ impl PublishReceivedRecv {
             app_state,
         );
         let recv = Self {
+            reservation,
             control: writer.control.clone(),
             state: transport_state,
             writer: Some(writer.into()),
@@ -499,6 +505,8 @@ impl PublishReceivedRecv {
     }
 
     fn finish(&mut self, status_code: u64) {
+        // Whoever hears the end may request the track again at once.
+        self.reservation = None;
         self.drain.mark_finished();
         if let Some(mut state) = self.state.lock_mut() {
             state.done = true;
