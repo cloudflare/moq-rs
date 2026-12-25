@@ -38,26 +38,23 @@ impl<T> Queue<T> {
     /// Pop an item from the queue, waiting if necessary.
     pub async fn pop(&mut self) -> Option<T> {
         loop {
-            // Scope 1: try to pop an item
-            {
+            // Looking for an item and taking the epoch to wait on happen under one lock. With a lock
+            // for each, an item pushed in between has already advanced the epoch that is then waited
+            // on, and nothing wakes this pop until the next push.
+            let changed = {
                 let queue = self.state.lock();
-                if !queue.is_empty() {
-                    // Take mutable access only in a block
-                    if let Some((item, notifier)) = {
-                        let mut state_mut = queue.into_mut()?;
-                        state_mut.pop_front()
-                    } {
-                        if let Some(tx) = notifier {
-                            let _ = tx.send(()); // notify waiter
-                        }
-                        return Some(item);
+                if queue.is_empty() {
+                    queue.modified()?
+                } else {
+                    let (item, notifier) = queue.into_mut()?.pop_front()?;
+                    if let Some(tx) = notifier {
+                        let _ = tx.send(()); // notify waiter
                     }
+                    return Some(item);
                 }
-            }
+            };
 
-            // Scope 2: wait for modifications
-            let queue = self.state.lock();
-            queue.modified()?.await;
+            changed.await;
         }
     }
 
@@ -122,6 +119,11 @@ impl<T> Default for Queue<T> {
 mod tests {
     use super::*;
     use futures::poll;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
 
     #[tokio::test]
     async fn receipt_is_confirmed_only_when_its_item_is_popped() {
@@ -160,5 +162,60 @@ mod tests {
         assert_eq!(consumer.pop().await, Some("second"));
         drop(producer);
         assert_eq!(consumer.pop().await, None);
+    }
+
+    /// Every item is pushed as soon as the previous one was popped, so many pushes land while the next pop is
+    /// between finding the queue empty and waiting for it to change. None of them may be slept through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_racing_a_pop_always_wakes_it() {
+        const ROUNDS: usize = 20_000;
+        let (mut producer, mut consumer) = Queue::default().split();
+        let popped = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut pops = tokio::spawn({
+            let popped = popped.clone();
+            async move {
+                for round in 0..ROUNDS {
+                    assert_eq!(consumer.pop().await, Some(round));
+                    popped.store(round + 1, Ordering::Release);
+                }
+            }
+        });
+        let pushes = std::thread::spawn({
+            let (popped, stop) = (popped.clone(), stop.clone());
+            move || {
+                for round in 0..ROUNDS {
+                    while popped.load(Ordering::Acquire) < round {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    producer.push(round).unwrap();
+                }
+                // Dropping the producer wakes the consumer, so it is kept until every item is popped.
+                while popped.load(Ordering::Acquire) < ROUNDS && !stop.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        // Judged by progress rather than by a total time, so that a slow machine does not fail it.
+        let mut last = 0;
+        while tokio::time::timeout(Duration::from_secs(1), &mut pops)
+            .await
+            .map(|done| done.unwrap())
+            .is_err()
+        {
+            let now = popped.load(Ordering::Acquire);
+            if now == last {
+                stop.store(true, Ordering::Relaxed);
+                pushes.join().unwrap();
+                panic!("item {now} was pushed and its pop still sleeps");
+            }
+            last = now;
+        }
+        pushes.join().unwrap();
     }
 }
