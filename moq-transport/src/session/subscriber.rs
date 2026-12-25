@@ -1389,15 +1389,15 @@ impl Subscriber {
     /// are keyed independently, so clearing unconditionally would let a
     /// speculative lookup strip an inbound PUBLISH's reservations.
     pub(super) fn remove_subscribe(&self, id: u64) -> Option<SubscribeRecv> {
-        let subscribe = self
-            .subscribes
-            .lock()
-            .ok()
-            .and_then(|mut s| s.remove(&id))?;
+        // The reservations go under the lock the entry goes under: whoever finds
+        // it gone, its handle as it drops among them, finds the name free.
+        let mut subscribes = self.subscribes.lock().ok()?;
+        let subscribe = subscribes.remove(&id)?;
         if let Ok(mut aliases) = self.track_alias_map.lock() {
             aliases.remove_by_request_id(id);
         }
         self.drop_subscribe_name(id);
+        drop(subscribes);
         Some(subscribe)
     }
 
@@ -4447,6 +4447,51 @@ mod tests {
             subscriber.track_alias_map.lock().unwrap().is_empty(),
             "remove_subscribe should release the track alias"
         );
+    }
+
+    /// Two may end one subscription: its handle as it drops, and the session itself.
+    /// The second finds no entry and goes on as if the name were free, so it has to be.
+    #[tokio::test]
+    async fn whoever_finds_a_subscription_gone_finds_its_name_free() {
+        let subscriber = test_subscriber(loopback_session().await);
+        let track = test_track("video");
+        let name = FullTrackName {
+            namespace: track.namespace.clone(),
+            name: track.name.clone(),
+        };
+        let subscribe = register_test_subscribe(&subscriber, track, 0, 42);
+        subscriber
+            .subscriber_names
+            .lock()
+            .unwrap()
+            .insert(name.clone(), 0);
+
+        // The alias goes after the entry and before the name, so holding the aliases
+        // keeps the session between the two.
+        let gate = subscriber.track_alias_map.lock().unwrap();
+        let session = std::thread::spawn({
+            let subscriber = subscriber.clone();
+            move || subscriber.remove_subscribe(0).is_some()
+        });
+        let (tell, told) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn({
+            let subscriber = subscriber.clone();
+            move || {
+                while subscriber.subscribes.lock().unwrap().contains_key(&0) {
+                    std::thread::yield_now();
+                }
+                drop(subscribe);
+                tell.send(subscriber.has_subscriber_name(&name)).unwrap();
+            }
+        });
+
+        // Nothing is told while the entry is held as well: the gate opens after a while.
+        let early = told.recv_timeout(Duration::from_millis(100));
+        drop(gate);
+        let taken = early.unwrap_or_else(|_| told.recv().unwrap());
+        assert!(session.join().unwrap(), "the session ended it");
+        handle.join().unwrap();
+        assert!(!taken, "the entry was gone and the name still taken");
     }
 
     /// An inbound PUBLISH must claim its Track Alias so racing Object streams
