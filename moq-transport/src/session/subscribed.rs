@@ -636,6 +636,9 @@ impl Subscribed {
         }
 
         self.terminal_started = true;
+        self.forwarder
+            .publisher
+            .release_subscribed_name(self.info.id);
         let result = self
             .forwarder
             .publisher
@@ -682,6 +685,7 @@ impl Drop for Subscribed {
         } else {
             // Draft-18 Section 10.6 uses REQUEST_ERROR for subscription rejection, not the
             // legacy SUBSCRIBE_ERROR.
+            self.forwarder.publisher.drop_subscribe(self.info.id);
             self.forwarder.publisher.send_request_error(
                 "subscribe",
                 message::RequestError {
@@ -691,7 +695,6 @@ impl Drop for Subscribed {
                     reason: ReasonPhrase::new(err.to_string()),
                 },
             );
-            self.forwarder.publisher.drop_subscribe(self.info.id);
         };
     }
 }
@@ -3127,6 +3130,48 @@ mod tests {
             serve.await.unwrap(),
             Err(SessionError::Serve(ServeError::Closed(0x42)))
         ));
+    }
+
+    /// Whoever reads PUBLISH_DONE may subscribe again at once, before its delivery is
+    /// known here.
+    #[tokio::test]
+    async fn a_track_may_be_subscribed_to_again_once_publish_done_is_sent() {
+        let (subscribed, _recv, mut outgoing, _responses) = test_subscribed().await;
+        let mut publisher = subscribed.forwarder.publisher.clone();
+        let subscribe = |id| message::Subscribe {
+            id,
+            track_namespace: crate::coding::TrackNamespace::from_utf8_path("test"),
+            track_name: "again".into(),
+            params: KeyValuePairs::default(),
+        };
+        let (response_tx, mut responses) = tokio::sync::mpsc::unbounded_channel();
+        publisher
+            .bidi_response_map
+            .lock()
+            .unwrap()
+            .insert(2, response_tx);
+        publisher.recv_message(subscribe(2).into()).unwrap();
+        let first = publisher.subscribed().await.unwrap();
+        let serve = tokio::spawn(first.serve(closed_subgroup_track(0)));
+        accept_subscription(&mut responses).await;
+        let mut done = responses.recv().await.unwrap();
+        assert!(matches!(done.message, message::Message::PublishDone(_)));
+
+        publisher.recv_message(subscribe(4).into()).unwrap();
+        let _again = tokio::select! {
+            biased;
+            refused = outgoing.pop() => panic!("subscribing again was refused: {refused:?}"),
+            again = publisher.subscribed() => again.unwrap(),
+        };
+
+        // The name is the second's by then, and the first one's end leaves it alone.
+        done.complete(Ok(()));
+        serve.await.unwrap().unwrap();
+        publisher.recv_message(subscribe(6).into()).unwrap();
+        let Some(Message::RequestError(refused)) = outgoing.pop().await else {
+            panic!("a third subscription beside the second was let in");
+        };
+        assert_eq!(refused.id, 6);
     }
 
     #[tokio::test]

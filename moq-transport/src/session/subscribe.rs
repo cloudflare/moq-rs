@@ -14,8 +14,8 @@ use crate::{
 use crate::watch::State;
 
 use super::SessionError;
-use super::Subscriber;
 use super::{DoneOutcome, StreamDrain};
+use super::{Subscriber, TrackReservation};
 
 const SUBSCRIBE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 type SubscribeRequestSink = tokio::sync::mpsc::Sender<super::BidiResponse>;
@@ -257,19 +257,23 @@ impl Subscribe {
     /// wire message to send on the bidi request stream (draft-18) alongside it.
     /// The message is the one already built by `build_info`, so it is never
     /// constructed twice.
+    ///
+    /// Takes over what the caller has reserved for `request_id`, also when it fails.
     pub(super) fn new(
         subscriber: Subscriber,
         request_id: u64,
         track: TrackWriter,
         params: KeyValuePairs,
     ) -> Result<(Subscribe, SubscribeRecv, message::Subscribe), SessionError> {
+        let reservation = subscriber.reservation(request_id);
         let (msg, info) = Self::build_info(request_id, &track, params)?;
-        let (send, recv) = Self::from_parts(subscriber, info, track);
+        let (send, recv) = Self::from_parts(subscriber, reservation, info, track);
         Ok((send, recv, msg))
     }
 
     fn from_parts(
         subscriber: Subscriber,
+        reservation: TrackReservation,
         info: SubscribeInfo,
         track: TrackWriter,
     ) -> (Subscribe, SubscribeRecv) {
@@ -285,6 +289,7 @@ impl Subscribe {
         };
 
         let recv = SubscribeRecv {
+            reservation: Some(reservation),
             state: recv,
             control: track.control.clone(),
             initial_new_group: send.info.params.new_group_request().ok().flatten(),
@@ -470,6 +475,9 @@ impl ops::Deref for Subscribe {
 }
 
 pub(super) struct SubscribeRecv {
+    /// First, because fields drop in order and dropping the next ones tells whoever
+    /// waits that the track is over.
+    reservation: Option<TrackReservation>,
     state: State<SubscribeState>,
     control: std::sync::Arc<serve::TrackControl>,
     initial_new_group: Option<u64>,
@@ -556,6 +564,10 @@ impl SubscribeRecv {
         let (outcome, terminal) = self
             .drain
             .arm(ServeError::Closed(done.status_code), done.stream_count);
+        // The record below wakes whoever waits for the end, as the end itself does.
+        if terminal.is_some() {
+            self.release();
+        }
         if first {
             if let Some(mut state) = self.state.lock().into_mut() {
                 state.publish_done = Some(done);
@@ -605,9 +617,15 @@ impl SubscribeRecv {
         }
     }
 
+    /// Let go of the track's name and alias.
+    pub(super) fn release(&mut self) {
+        self.reservation = None;
+    }
+
     /// Apply the terminal state, closing the writer so the reader sees the end
-    /// of the track.
+    /// of the track. Its name is free by then.
     pub(super) fn finish(&mut self, err: ServeError) {
+        self.release();
         self.drain.mark_finished();
         if let Some(writer) = self.writer.take() {
             if let Err(err) = writer.close(err.clone()) {
